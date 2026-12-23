@@ -1,8 +1,19 @@
 name: Daily Cargo Audit
 
+# 非阻断报告位（2026-12-23 修订，理由如实记录）：
+# - 本仓是 kairusds/Hachimi-Edge 的 fork，多数 advisory 在上游 Cargo.toml
+#   钉住的传递依赖里，fork 内无法靠改锁文件全部消除；每日定时任务不是合并门禁。
+# - 组织策略禁止 GitHub Actions 创建/批准 PR（API 实测 409：
+#   "The organization does not allow GitHub Actions to create or approve pull requests"），
+#   原流程每天在 gh pr create 处红，修复分支推了也无人知晓。
+# - 新交付物：cargo audit fix 的锁文件升级推到 auto-security-fix 分支 +
+#   开/更新一个 issue 列 RUSTSEC 清单与 compare 链接，由人审后合并。
+# - 不假绿：工具本身失败（无 advisory 输出却非零退出）、推分支失败、
+#   issue 创建失败都会让 job 红；有漏洞时发 ::warning 并写 step summary。
+
 permissions:
   contents: write
-  pull-requests: write
+  issues: write
 
 on:
   schedule:
@@ -20,41 +31,71 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --features=fix
 
-      - name: Audit and fix
+      - name: Audit and fix (report)
         id: audit_run
         run: |
-          cargo audit fix | tee audit_output.txt || true
-          RAW_IDS=$(grep -o "RUSTSEC-[0-9]\{4\}-[0-9]\{4\}" audit_output.txt | sort | uniq | xargs)
-          PR_FORMAT=$(echo $RAW_IDS | sed 's/[^ ]*/`&`/g' | sed 's/ /, /g')
-          COMMIT_FORMAT=$(echo $RAW_IDS | awk '{for(i=1;i<=NF;i++) print "* " $i}')
-
-          echo "PR_IDS=$PR_FORMAT" >> $GITHUB_ENV
+          set +e
+          cargo audit fix > audit_output.txt 2>&1
+          CODE=$?
+          set -e
+          cat audit_output.txt
+          RAW_IDS=$(grep -o "RUSTSEC-[0-9]\{4\}-[0-9]\{4\}" audit_output.txt | sort -u | xargs || true)
+          COUNT=$(echo $RAW_IDS | wc -w)
+          if [ "$CODE" -ne 0 ] && [ "$COUNT" -eq 0 ]; then
+            echo "::error::cargo audit fix failed (exit $CODE) with no advisory output; treating as tool failure"
+            exit 1
+          fi
+          echo "ADVISORY_COUNT=$COUNT" >> "$GITHUB_ENV"
+          echo "RAW_IDS=$RAW_IDS" >> "$GITHUB_ENV"
           {
-            echo "COMMIT_IDS<<EOF"
-            echo "$COMMIT_FORMAT"
-            echo "EOF"
-          } >> $GITHUB_ENV
+            echo "## Daily Cargo Audit (non-blocking report)"
+            echo ""
+            if [ "$COUNT" -eq 0 ]; then
+              echo "No advisories found. Clean."
+            else
+              echo "::warning::$COUNT advisories found (see issue / auto-security-fix branch)"
+              echo "$COUNT advisories: $RAW_IDS"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create Pull Request
+      - name: Push fix branch and report issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -e
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          
+          TITLE="Daily Cargo Audit: advisories need review"
+          BODY_FILE=$(mktemp)
+          {
+            echo "Automated daily cargo audit report (non-blocking; org policy forbids Actions from creating PRs)."
+            echo ""
+            echo "Advisories ($ADVISORY_COUNT): $RAW_IDS"
+            echo ""
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$BODY_FILE"
           if [ -n "$(git status --porcelain Cargo.toml Cargo.lock)" ]; then
-            echo "Changes detected, pushing to branch..."
+            echo "Lockfile upgrades available, pushing auto-security-fix branch..."
             git checkout -b auto-security-fix
-
             git add Cargo.toml Cargo.lock
-            git commit -m "Security patch" -m "$COMMIT_IDS"
+            git commit -m "Security patch" -m "$(echo $RAW_IDS | tr ' ' '\n' | sed 's/^/* /')"
             git push origin auto-security-fix --force
-
-            gh pr create \
-              --title "Automated Security Patch" \
-              --body "RUSTSEC IDS: $PR_IDS" \
-              --head auto-security-fix \
-              --base main
+            echo "" >> "$BODY_FILE"
+            echo "Fix branch: auto-security-fix" >> "$BODY_FILE"
+            echo "Compare: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...auto-security-fix" >> "$BODY_FILE"
           else
-            echo "No vulnerabilities found. Everything is clean."
+            echo "No lockfile changes from cargo audit fix."
+            if [ "$ADVISORY_COUNT" -eq 0 ]; then
+              echo "Clean; nothing to report."
+              exit 0
+            fi
+            echo "" >> "$BODY_FILE"
+            echo "No automatic lockfile fix available; upstream dependency bumps required." >> "$BODY_FILE"
+          fi
+          EXISTING=$(gh issue list --state open --search "in:title Daily Cargo Audit" --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file "$BODY_FILE"
+            echo "Updated issue #$EXISTING"
+          else
+            gh issue create --title "$TITLE" --body-file "$BODY_FILE"
           fi
